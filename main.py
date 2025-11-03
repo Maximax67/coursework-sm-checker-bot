@@ -1,14 +1,13 @@
 import asyncio
 import html
-
 from contextlib import asynccontextmanager
 from io import BytesIO
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Tuple
+from typing import Any, AsyncGenerator, Dict, List, Tuple
 
 import httpx
 import pandas as pd
-from fastapi import FastAPI, BackgroundTasks, HTTPException
+from fastapi import FastAPI, BackgroundTasks, HTTPException, Depends
 from pydantic_settings import BaseSettings
 from sqlalchemy import (
     MetaData,
@@ -20,10 +19,12 @@ from sqlalchemy import (
     select,
     update,
     insert,
+    func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncEngine, AsyncConnection
-from sqlalchemy.sql import func
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 
@@ -55,9 +56,10 @@ sheet_rows = Table(
     ),
 )
 
-engine: AsyncEngine = create_async_engine(
-    settings.DATABASE_URL, future=True, echo=False
+engine = create_async_engine(
+    settings.DATABASE_URL, future=True, echo=False, poolclass=NullPool
 )
+AsyncSessionLocal = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
 def normalize_value(v: Any) -> str:
@@ -85,9 +87,7 @@ async def read_sheet_into_df(sheet_bytes: bytes) -> pd.DataFrame:
 
     def _read():
         bio = BytesIO(sheet_bytes)
-        df = pd.read_excel(bio, header=1, engine="openpyxl")
-
-        return df
+        return pd.read_excel(bio, header=1, engine="openpyxl")
 
     df = await loop.run_in_executor(None, _read)
 
@@ -104,7 +104,6 @@ def extract_rows_from_df(df: pd.DataFrame) -> List[Tuple[str, Dict[str, str]]]:
             continue
 
         student_name = normalize_value(r.iloc[3])
-
         row_dict = {str(col): normalize_value(r.get(col)) for col in headers[7:]}
         rows.append((student_name, row_dict))
 
@@ -116,8 +115,8 @@ async def ensure_tables() -> None:
         await conn.run_sync(metadata.create_all)
 
 
-async def load_existing_rows_map(conn: AsyncConnection) -> Dict[str, Dict[str, str]]:
-    q = select(sheet_rows.c.student_name, sheet_rows.c.data).select_from(sheet_rows)
+async def load_existing_rows_map(conn: AsyncSession) -> Dict[str, Dict[str, str]]:
+    q = select(sheet_rows.c.student_name, sheet_rows.c.data)
     res = await conn.execute(q)
     rows = res.fetchall()
 
@@ -149,8 +148,7 @@ def format_diff_message(changes: List[Tuple[str, List[Tuple[str, str, str]]]]) -
     if not changes:
         return ""
 
-    lines = []
-    lines.append("<b>Оновлення таблички курсових</b>\n")
+    lines = ["<b>Оновлення таблички курсових</b>\n"]
     for student, diffs in changes:
         student_escaped = html.escape(student)
         lines.append(f"<b>{student_escaped}</b>")
@@ -171,10 +169,13 @@ def format_diff_message(changes: List[Tuple[str, List[Tuple[str, str, str]]]]) -
 
     return "\n".join(lines)
 
+async def get_conn() -> AsyncGenerator[AsyncSession, None]:
+    async with AsyncSessionLocal() as session:
+        yield session
 
 async def startup():
     await ensure_tables()
-    async with engine.connect() as conn:
+    async with AsyncSessionLocal() as conn:
         existing = await load_existing_rows_map(conn)
         if existing:
             return
@@ -196,7 +197,7 @@ async def startup():
                         last_updated=datetime.now(timezone.utc),
                     )
                 )
-            except Exception as e:
+            except Exception:
                 pass
 
         await conn.commit()
@@ -220,53 +221,54 @@ def index() -> Dict[str, bool]:
 
 
 @app.get("/refresh")
-async def refresh_endpoint(background: BackgroundTasks):
+async def refresh_endpoint(
+    background: BackgroundTasks, conn: AsyncSession = Depends(get_conn)
+):
     try:
         content = await fetch_sheet_bytes(settings.SHEET_URL)
         df = await read_sheet_into_df(content)
     except Exception as e:
         print(e)
-        raise HTTPException(status_code=500, detail=f"Failed to fetch/read sheet")
+        raise HTTPException(status_code=500, detail="Failed to fetch/read sheet")
 
     headers = list(df.columns)
     parsed_rows = extract_rows_from_df(df)
     start_col_idx = 7
 
-    async with engine.begin() as conn:
-        existing_map = await load_existing_rows_map(conn)
-        changes = []
+    existing_map = await load_existing_rows_map(conn)
+    changes = []
 
-        for student_name, row_dict in parsed_rows:
-            old_data = existing_map.get(student_name)
-            if old_data is None:
-                diffs = []
-                for col in headers[start_col_idx:]:
-                    colk = str(col)
-                    new_v = normalize_value(row_dict.get(colk))
-                    if new_v != "":
-                        diffs.append((colk, "", new_v))
+    for student_name, row_dict in parsed_rows:
+        old_data = existing_map.get(student_name)
+        if old_data is None:
+            diffs = []
+            for col in headers[start_col_idx:]:
+                colk = str(col)
+                new_v = normalize_value(row_dict.get(colk))
+                if new_v != "":
+                    diffs.append((colk, "", new_v))
 
-                if diffs:
-                    changes.append((student_name, diffs))
+            if diffs:
+                changes.append((student_name, diffs))
 
-                await conn.execute(
-                    insert(sheet_rows).values(
-                        student_name=student_name,
-                        data=row_dict,
-                        last_updated=datetime.now(timezone.utc),
-                    )
+            await conn.execute(
+                insert(sheet_rows).values(
+                    student_name=student_name,
+                    data=row_dict,
+                    last_updated=datetime.now(timezone.utc),
                 )
-            else:
-                diffs = compare_rows(old_data, row_dict, headers, start_col_idx)
-                if diffs:
-                    changes.append((student_name, diffs))
-                    await conn.execute(
-                        update(sheet_rows)
-                        .where(sheet_rows.c.student_name == student_name)
-                        .values(data=row_dict, last_updated=datetime.now(timezone.utc))
-                    )
+            )
+        else:
+            diffs = compare_rows(old_data, row_dict, headers, start_col_idx)
+            if diffs:
+                changes.append((student_name, diffs))
+                await conn.execute(
+                    update(sheet_rows)
+                    .where(sheet_rows.c.student_name == student_name)
+                    .values(data=row_dict, last_updated=datetime.now(timezone.utc))
+                )
 
-        await conn.commit()
+    await conn.commit()
 
     if not changes:
         return {"status": "ok", "message": "No changes detected."}
@@ -279,8 +281,8 @@ async def refresh_endpoint(background: BackgroundTasks):
             text=message,
             disable_notification=False,
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to send update message")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to send update message")
 
     return {
         "status": "ok",
