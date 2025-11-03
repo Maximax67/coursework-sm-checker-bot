@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+pandas
+pydantic
+pydantic_settings
+openpyxl
+httpx
+sqlalchemy
+asyncpg
+aiogram
+python-dotenv
