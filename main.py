@@ -63,14 +63,17 @@ AsyncSessionLocal = sessionmaker(engine, class_=AsyncSession, expire_on_commit=F
 
 
 def normalize_value(v: Any, convert_to_bool: bool = False) -> str:
-    if isinstance(v, bool) or convert_to_bool:
-        return "Так" if v else "Ні"
-
-    if pd.isna(v):
-        return ""
-
     if isinstance(v, float) and v.is_integer():
-        return str(int(v))
+        v = str(int(v))
+    elif pd.isna(v):
+        v = ""
+
+    if isinstance(v, bool) or convert_to_bool:
+        v_str = str(v)
+        if v_str == "0" or v_str == "Ні":
+            return "Ні"
+
+        return "Так" if v else "Ні"
 
     return str(v).strip()
 
