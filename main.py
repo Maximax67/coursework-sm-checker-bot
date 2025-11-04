@@ -163,10 +163,10 @@ def format_diff_message(changes: List[Tuple[str, List[Tuple[str, str, str]]]]) -
 
             if old:
                 lines.append(
-                    f"  • {col_escaped}: <b>{old_escaped}</b> → <b>{new_escaped}</b>"
+                    f"• {col_escaped}: <b>{old_escaped}</b> → <b>{new_escaped}</b>"
                 )
             else:
-                lines.append(f"  • {col_escaped}: <b>{new_escaped}</b>")
+                lines.append(f"• {col_escaped}: <b>{new_escaped}</b>")
 
         lines.append("")
 
