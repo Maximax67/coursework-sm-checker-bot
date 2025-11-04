@@ -7,7 +7,7 @@ from typing import Any, AsyncGenerator, Dict, List, Tuple
 
 import httpx
 import pandas as pd
-from fastapi import FastAPI, BackgroundTasks, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, Query
 from pydantic_settings import BaseSettings
 from sqlalchemy import (
     MetaData,
@@ -39,7 +39,7 @@ class Settings(BaseSettings):
         env_file = ".env"
 
 
-settings = Settings()
+settings = Settings()  # type: ignore[call-arg]
 metadata = MetaData()
 
 sheet_rows = Table(
@@ -59,18 +59,18 @@ sheet_rows = Table(
 engine = create_async_engine(
     settings.DATABASE_URL, future=True, echo=False, poolclass=NullPool
 )
-AsyncSessionLocal = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+AsyncSessionLocal = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)  # type: ignore[call-overload]
 
 
-def normalize_value(v: Any) -> str:
+def normalize_value(v: Any, convert_to_bool: bool = False) -> str:
+    if isinstance(v, bool) or convert_to_bool:
+        return "Так" if v else "Ні"
+
     if pd.isna(v):
         return ""
 
     if isinstance(v, float) and v.is_integer():
         return str(int(v))
-
-    if isinstance(v, bool):
-        return "Так" if v else "Ні"
 
     return str(v).strip()
 
@@ -85,7 +85,7 @@ async def fetch_sheet_bytes(url: str) -> bytes:
 async def read_sheet_into_df(sheet_bytes: bytes) -> pd.DataFrame:
     loop = asyncio.get_running_loop()
 
-    def _read():
+    def _read() -> pd.DataFrame:
         bio = BytesIO(sheet_bytes)
         return pd.read_excel(bio, header=1, engine="openpyxl")
 
@@ -104,7 +104,10 @@ def extract_rows_from_df(df: pd.DataFrame) -> List[Tuple[str, Dict[str, str]]]:
             continue
 
         student_name = normalize_value(r.iloc[3])
-        row_dict = {str(col): normalize_value(r.get(col)) for col in headers[7:]}
+        row_dict = {
+            str(col): normalize_value(r.get(col), i < 2)
+            for i, col in enumerate(headers[7:])
+        }
         rows.append((student_name, row_dict))
 
     return rows
@@ -130,13 +133,13 @@ def compare_rows(
     start_col_idx: int,
 ) -> List[Tuple[str, str, str]]:
     diffs = []
-    for col in headers[start_col_idx:]:
+    for i, col in enumerate(headers[start_col_idx:]):
         col_key = str(col)
         old_v = normalize_value(
-            old_data.get(col_key) if isinstance(old_data, dict) else old_data
+            old_data.get(col_key) if isinstance(old_data, dict) else old_data, i < 2
         )
         new_v = normalize_value(
-            new_data.get(col_key) if isinstance(new_data, dict) else new_data
+            new_data.get(col_key) if isinstance(new_data, dict) else new_data, i < 2
         )
         if old_v != new_v:
             diffs.append((col_key, old_v, new_v))
@@ -169,11 +172,13 @@ def format_diff_message(changes: List[Tuple[str, List[Tuple[str, str, str]]]]) -
 
     return "\n".join(lines)
 
+
 async def get_conn() -> AsyncGenerator[AsyncSession, None]:
     async with AsyncSessionLocal() as session:
         yield session
 
-async def startup():
+
+async def startup() -> None:
     await ensure_tables()
     async with AsyncSessionLocal() as conn:
         existing = await load_existing_rows_map(conn)
@@ -204,7 +209,7 @@ async def startup():
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await startup()
     yield
 
@@ -222,8 +227,9 @@ def index() -> Dict[str, bool]:
 
 @app.get("/refresh")
 async def refresh_endpoint(
-    background: BackgroundTasks, conn: AsyncSession = Depends(get_conn)
-):
+    conn: AsyncSession = Depends(get_conn),
+    silent: bool = Query(False, description="If true, do not send Telegram message"),
+) -> Dict[str, Any]:
     try:
         content = await fetch_sheet_bytes(settings.SHEET_URL)
         df = await read_sheet_into_df(content)
@@ -242,9 +248,9 @@ async def refresh_endpoint(
         old_data = existing_map.get(student_name)
         if old_data is None:
             diffs = []
-            for col in headers[start_col_idx:]:
+            for i, col in enumerate(headers[start_col_idx:]):
                 colk = str(col)
-                new_v = normalize_value(row_dict.get(colk))
+                new_v = normalize_value(row_dict.get(colk), i < 2)
                 if new_v != "":
                     diffs.append((colk, "", new_v))
 
@@ -275,14 +281,15 @@ async def refresh_endpoint(
 
     message = format_diff_message(changes)
 
-    try:
-        await bot.send_message(
-            chat_id=settings.TELEGRAM_CHANNEL_ID,
-            text=message,
-            disable_notification=False,
-        )
-    except Exception:
-        raise HTTPException(status_code=500, detail="Failed to send update message")
+    if not silent:
+        try:
+            await bot.send_message(
+                chat_id=settings.TELEGRAM_CHANNEL_ID,
+                text=message,
+                disable_notification=False,
+            )
+        except Exception:
+            raise HTTPException(status_code=500, detail="Failed to send update message")
 
     return {
         "status": "ok",
